@@ -1,4 +1,6 @@
 import asyncio
+import functools
+import types
 
 import pytest
 from examples import ExampleAsyncClass, ExampleClassA, ExampleClassC
@@ -134,3 +136,237 @@ def test_async_call_on_initialized_instance():
     cls.init("pref")
     assert asyncio.run(cls.call_method_async("async_instance_method", 7)) == "pref:7"
     assert asyncio.run(cls.call_method_async("sync_method", 7)) == 14
+
+
+def test_class_preserves_method_declaration_order():
+    class OrderedCommands:
+        def zebra(self):
+            return "z"
+
+        @staticmethod
+        def alpha() -> str:
+            return "a"
+
+        @classmethod
+        def middle(cls) -> str:
+            return "m"
+
+        def beta(self):
+            return "b"
+
+    expected = ["zebra", "alpha", "middle", "beta"]
+    assert [m.name for m in Class(OrderedCommands, init=False).methods] == expected
+    assert [m.name for m in Class(OrderedCommands(), init=False).methods] == expected
+
+
+def test_class_preserves_declaration_order_with_inheritance_and_overrides():
+    class Base:
+        def base_z(self):
+            return "bz"
+
+        def shared(self):
+            return "base"
+
+        def base_a(self):
+            return "ba"
+
+    class Child(Base):
+        def child_z(self):
+            return "cz"
+
+        def shared(self):
+            return "child"
+
+        def child_a(self):
+            return "ca"
+
+    expected = ["child_z", "shared", "child_a", "base_z", "base_a"]
+    cls = Class(Child, init=False)
+    assert [m.name for m in cls.methods] == expected
+    assert cls.get_method("shared").call(Child()) == "child"
+
+    inst = Class(Child(), init=False)
+    assert [m.name for m in inst.methods] == expected
+    assert inst.call_method("shared") == "child"
+
+
+def test_instance_inspection_does_not_evaluate_properties():
+    class WithExplodingProperty:
+        def first(self):
+            return 1
+
+        @property
+        def boom(self):
+            raise RuntimeError("property should not be evaluated")
+
+        def second(self):
+            return 2
+
+    cls = Class(WithExplodingProperty(), init=False)
+    assert [m.name for m in cls.methods] == ["first", "second"]
+
+
+def test_diamond_discovery_respects_mro_and_shadowing():
+    class Root:
+        def root(self):
+            return "root"
+
+        def shared(self):
+            return "root"
+
+        def hidden(self):
+            return "hidden"
+
+    class Left(Root):
+        hidden = 1
+
+        def left(self):
+            return "left"
+
+    class Right(Root):
+        def shared(self):
+            return "right"
+
+        def right(self):
+            return "right"
+
+    class Child(Left, Right):
+        def child(self):
+            return "child"
+
+    for target in (Child, Child()):
+        cls = Class(target, init=False)
+        assert [method.name for method in cls.methods] == [
+            "child",
+            "left",
+            "shared",
+            "right",
+            "root",
+        ]
+        assert [method.name for method in Class(target, init=False, inherited=False).methods] == [
+            "child"
+        ]
+
+    assert Class(Child(), init=False).call_method("shared") == "right"
+
+
+def test_aliases_use_attribute_names_and_descriptor_metadata():
+    class Commands:
+        def original(self):
+            return "instance"
+
+        alias = original
+        _protected = original
+        static_alias = staticmethod(original)
+
+        @classmethod
+        def factory(cls) -> str:
+            return cls.__name__
+
+        class_alias = factory
+
+    for target in (Commands, Commands()):
+        cls = Class(target, init=False, protected=True)
+        assert [method.name for method in cls.methods] == [
+            "original",
+            "alias",
+            "_protected",
+            "static_alias",
+            "factory",
+            "class_alias",
+        ]
+        assert cls.get_method("static_alias").is_static
+        assert cls.get_method("class_alias").is_classmethod
+        assert cls.get_method("_protected").is_protected
+        assert cls.get_method("alias").attribute_name == "alias"
+        assert cls.call_method("class_alias") == "Commands"
+        assert "_protected" not in [method.name for method in Class(target, init=False).methods]
+        assert "static_alias" not in [
+            method.name for method in Class(target, init=False, static_methods=False).methods
+        ]
+
+    assert Class(Commands(), init=False).call_method("alias") == "instance"
+
+
+def test_private_attribute_name_tracks_its_defining_class():
+    class Base:
+        def __secret(self):
+            return "secret"
+
+    class Child(Base):
+        pass
+
+    cls = Class(Child(), init=False, private=True)
+    method = cls.get_method("__secret")
+    assert method.attribute_name == "_Base__secret"
+    assert method.is_private
+    assert method.is_inherited
+    assert cls.call_method("__secret") == "secret"
+    assert Class(Child(), init=False, private=True, inherited=False).methods == []
+
+
+def test_non_method_descriptors_are_never_evaluated():
+    class ExplodingDescriptor:
+        def __get__(self, instance, owner):
+            raise AssertionError("descriptor was evaluated")
+
+    class Commands:
+        __slots__ = ()
+        dynamic = ExplodingDescriptor()
+
+        @functools.cached_property
+        def cached(self):
+            raise AssertionError("cached property was evaluated")
+
+        def command(self):
+            return "ok"
+
+    for target in (Commands, Commands()):
+        cls = Class(target, init=False)
+        assert [method.name for method in cls.methods] == ["command"]
+
+
+def test_partial_and_partialmethod_discovery_and_calls():
+    def combine(left, right):
+        return f"{left}:{right}"
+
+    class Commands:
+        fixed = functools.partial(combine, "fixed")
+
+        def join(self, left, right):
+            return f"{left}:{right}"
+
+        prefixed = functools.partialmethod(join, "prefix")
+        static_prefixed = functools.partialmethod(staticmethod(combine), "static")
+
+    for target in (Commands, Commands()):
+        cls = Class(target, init=False)
+        assert [method.name for method in cls.methods] == [
+            "fixed",
+            "join",
+            "prefixed",
+            "static_prefixed",
+        ]
+        assert [param.name for param in cls.get_method("prefixed").params] == ["right"]
+        assert cls.get_method("fixed").is_static
+        assert cls.get_method("static_prefixed").is_static
+        assert cls.call_method("fixed", "value") == "fixed:value"
+        assert cls.call_method("static_prefixed", "value") == "static:value"
+
+    assert Class(Commands(), init=False).call_method("prefixed", "value") == "prefix:value"
+
+
+def test_instance_shadowing_and_dynamic_bound_methods():
+    class Commands:
+        def hidden(self):
+            return "class"
+
+        def original(self):
+            return "original"
+
+    instance = Commands()
+    instance.hidden = None
+    instance.dynamic = types.MethodType(Commands.original, instance)
+    cls = Class(instance, init=False)
+    assert [method.name for method in cls.methods] == ["original", "dynamic"]
+    assert cls.call_method("dynamic") == "original"

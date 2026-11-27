@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+import builtins
 import functools
 import inspect
+from collections.abc import Callable
 from dataclasses import dataclass
+from types import GetSetDescriptorType, MethodDescriptorType, WrapperDescriptorType
 from typing import TypeAlias
 
 import docstring_parser
@@ -269,53 +272,104 @@ class Class:
     @functools.cached_property
     def _class_base(self) -> type:
         if self.is_initialized:
-            return self.cls.__class__ if hasattr(self.cls, "__class__") else type(self.cls)
+            return type(self.cls)
         if isinstance(self.cls, type):
             return self.cls
 
         return type(self.cls)
 
+    def _resolve_ordered_member(
+        self, descriptor: RuntimeValue, *, bind: bool = True
+    ) -> Callable[..., RuntimeValue] | None:
+        target = descriptor
+        while isinstance(target, functools.partialmethod):
+            target = target.func
+
+        if isinstance(target, (staticmethod, classmethod)):
+            target = target.__func__
+
+        if not (
+            inspect.isfunction(target)
+            or inspect.ismethod(target)
+            or isinstance(target, (functools.partial, MethodDescriptorType, WrapperDescriptorType))
+        ):
+            return None
+
+        if (
+            bind
+            and not isinstance(descriptor, functools.partial)
+            and hasattr(descriptor, "__get__")
+        ):
+            return descriptor.__get__(self.cls if self.is_initialized else None, self._class_base)
+
+        if callable(descriptor):
+            return descriptor
+
+        return None
+
+    def _instance_namespace(self, owners: tuple[type, ...]) -> builtins.dict[str, RuntimeValue]:
+        if self.is_initialized:
+            for owner in owners:
+                descriptor = owner.__dict__.get("__dict__")
+                if isinstance(descriptor, GetSetDescriptorType):
+                    return descriptor.__get__(self.cls, self._class_base)
+
+        return {}
+
+    def _iter_ordered_members(self) -> list[tuple[str, Callable[..., RuntimeValue]]]:
+        owners = inspect.getmro(self._class_base)
+        instance_dict = self._instance_namespace(owners)
+        members: list[tuple[str, Callable[..., RuntimeValue]]] = []
+        seen: set[str] = set()
+
+        for owner in owners:
+            for name, descriptor in owner.__dict__.items():
+                if name in seen:
+                    continue
+
+                seen.add(name)
+
+                if owner is object:
+                    continue
+
+                if name in instance_dict and not inspect.isdatadescriptor(descriptor):
+                    member = self._resolve_ordered_member(instance_dict[name], bind=False)
+                else:
+                    member = self._resolve_ordered_member(descriptor)
+
+                if member is not None:
+                    members.append((name, member))
+
+        for name, value in instance_dict.items():
+            if name not in seen:
+                member = self._resolve_ordered_member(value, bind=False)
+                if member is not None:
+                    members.append((name, member))
+
+        return members
+
     def _find_methods(self) -> MethodMap:
         method_filter = MethodFilter(**self.extractor_kwargs)
-        if self.is_initialized:
-            bound_members = inspect.getmembers(
-                self.cls,
-                inspect.ismethod,
-            )
-            member_names = {name for name, _ in bound_members}
-            static_members = [
-                (name, member)
-                for name, member in inspect.getmembers(
-                    self._class_base,
-                    lambda m: inspect.isfunction(m) or inspect.ismethoddescriptor(m),
-                )
-                if name not in member_names
-            ]
-            members = bound_members + static_members
-        else:
-            members = inspect.getmembers(
-                self.cls,
-                lambda m: (
-                    inspect.isfunction(m) or inspect.ismethod(m) or inspect.ismethoddescriptor(m)
-                ),
-            )
+        members = self._iter_ordered_members()
 
-        methods = {}
+        methods: MethodMap = {}
         method_objects: list[Method] = []
-        for _, member in members:
-            if (
-                inspect.ismethoddescriptor(member)
-                and getattr(member, "__objclass__", None) is not self._class_base
-            ):
-                continue
-
+        for name, member in members:
             try:
-                method_objects.append(Method(member, self._class_base, skip_self=self.skip_self))
+                method_objects.append(
+                    Method(
+                        member,
+                        self._class_base,
+                        skip_self=self.skip_self,
+                        attribute_name=name,
+                    )
+                )
             except (TypeError, ValueError):
                 continue
 
         for method in method_filter.extract(method_objects):
-            methods[method.name] = method
+            if method.name not in methods:
+                methods[method.name] = method
 
         return methods
 

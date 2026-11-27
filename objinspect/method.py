@@ -1,3 +1,4 @@
+import functools
 import inspect
 from collections.abc import Callable
 from inspect import _ParameterKind
@@ -14,9 +15,11 @@ class Method(Function):
         method (Callable): The method to be inspected.
         cls (type): The class to which the method belongs.
         skip_self (bool, optional): Whether to skip the self parameter.
+        attribute_name (str | None): Exact class attribute used for discovery and dispatch.
 
     Attributes:
         name (str): The name of the method.
+        attribute_name (str): Lookup name, including Python name mangling for private methods.
         docstring (str): The docstring of the method.
         has_docstring (bool): Whether the method has a docstring.
         description (str): The description part of the method's docstring.
@@ -33,24 +36,25 @@ class Method(Function):
     """
 
     def __init__(
-        self, method: Callable[..., RuntimeValue], cls: type, skip_self: bool = True
+        self,
+        method: Callable[..., RuntimeValue],
+        cls: type,
+        skip_self: bool = True,
+        *,
+        attribute_name: str | None = None,
     ) -> None:
         super().__init__(method, skip_self)
 
         self.cls = cls
+        self.attribute_name = attribute_name or self.name
 
-    def _lookup_descriptor(self) -> tuple[type, RuntimeValue] | tuple[None, None]:
-        """Return the defining class and descriptor for this method, if found."""
-        for cls in inspect.getmro(self.cls):
-            candidate_names = [self.name]
-            if self.is_private:
-                candidate_names.append(f"_{cls.__name__.lstrip('_')}{self.name}")
-
-            for candidate_name in candidate_names:
-                if candidate_name in cls.__dict__:
-                    return cls, cls.__dict__[candidate_name]
-
-        return None, None
+        if attribute_name is not None:
+            self.name = attribute_name
+            for owner in inspect.getmro(cls):
+                prefix = f"_{owner.__name__.lstrip('_')}__"
+                if attribute_name.startswith(prefix) and not attribute_name.endswith("__"):
+                    self.name = attribute_name[len(prefix) - 2 :]
+                    break
 
     @property
     def class_instance(self) -> RuntimeValue | None:
@@ -60,23 +64,20 @@ class Method(Function):
     @property
     def is_static(self) -> bool:
         """Whether the method is a static method."""
-        if not inspect.isroutine(self.func):
-            return False
-
         _, descriptor = self._lookup_descriptor()
-        if descriptor is not None:
-            return isinstance(descriptor, staticmethod)
+        while isinstance(descriptor, functools.partialmethod):
+            descriptor = descriptor.func
 
-        return False
+        return isinstance(descriptor, (staticmethod, functools.partial))
 
     @property
     def is_classmethod(self) -> bool:
         """Whether the method is a class method."""
         _, descriptor = self._lookup_descriptor()
-        if descriptor is not None:
-            return isinstance(descriptor, classmethod)
+        while isinstance(descriptor, functools.partialmethod):
+            descriptor = descriptor.func
 
-        return False
+        return isinstance(descriptor, classmethod)
 
     @property
     def is_property(self) -> bool:
@@ -104,6 +105,18 @@ class Method(Function):
         """Whether the method is inherited from a parent class."""
         owner_cls, _ = self._lookup_descriptor()
         return owner_cls is not None and owner_cls is not self.cls
+
+    def _lookup_descriptor(self) -> tuple[type, RuntimeValue] | tuple[None, None]:
+        for cls in inspect.getmro(self.cls):
+            candidate_names = [self.attribute_name]
+            if self.attribute_name == self.name and self.is_private:
+                candidate_names.append(f"_{cls.__name__.lstrip('_')}{self.name}")
+
+            for candidate_name in candidate_names:
+                if candidate_name in cls.__dict__:
+                    return cls, cls.__dict__[candidate_name]
+
+        return None, None
 
 
 class MethodFilter:
