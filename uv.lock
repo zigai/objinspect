@@ -292,7 +292,6 @@ source = { editable = "." }
 dependencies = [
     { name = "docstring-parser" },
     { name = "stdl" },
-    { name = "typing-extensions" },
 ]
 
 [package.optional-dependencies]
@@ -328,7 +327,6 @@ requires-dist = [
     { name = "rattle-lint", marker = "extra == 'dev'", specifier = ">=3.4.0" },
     { name = "ruff", marker = "extra == 'dev'", specifier = "==0.16.10" },
     { name = "stdl", specifier = ">=0.7.1" },
-    { name = "typing-extensions", specifier = ">=4.7.1" },
 ]
 provides-extras = ["test", "dev"]
 

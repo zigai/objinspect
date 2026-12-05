@@ -7,7 +7,7 @@ license = "MIT"
 license-files = ["LICENSE"]
 readme = "README.md"
 requires-python = ">=3.11"
-dependencies = ["docstring-parser>=0.17.0", "stdl>=0.7.1", "typing-extensions>=4.7.1"]
+dependencies = ["docstring-parser>=0.17.0", "stdl>=0.7.1"]
 
 classifiers = [
     "Typing :: Typed",
@@ -37,7 +37,6 @@ keywords = [
     "type-hints",
     "developer-tools",
     "prettydir",
-
 ]
 
 [project.optional-dependencies]

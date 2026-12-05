@@ -5,8 +5,6 @@ from collections.abc import Hashable, Iterable, Mapping
 from enum import EnumMeta
 from typing import TypeAlias, TypeGuard
 
-import typing_extensions
-
 UNION_ORIGINS = {typing.Union, types.UnionType}
 RuntimeValue: TypeAlias = object | type
 TypeAnnotation: TypeAlias = object | type
@@ -266,7 +264,7 @@ def is_direct_literal(t: TypeAnnotation) -> bool:
 
     Example:
         ```python
-        >>> from typing_extensions import Literal
+        >>> from typing import Literal
         >>> is_direct_literal(Literal[1, 2, 3])
         True
         >>> is_direct_literal(Literal)
@@ -277,10 +275,10 @@ def is_direct_literal(t: TypeAnnotation) -> bool:
         False
         ```
     """
-    if t is typing_extensions.Literal:
+    if t is typing.Literal:
         return False
 
-    return hasattr(t, "__origin__") and t.__origin__ is typing_extensions.Literal
+    return hasattr(t, "__origin__") and t.__origin__ is typing.Literal
 
 
 def is_or_contains_literal(t: TypeAnnotation) -> bool:
@@ -289,8 +287,7 @@ def is_or_contains_literal(t: TypeAnnotation) -> bool:
 
     Example:
         ```python
-        >>> from typing import Union, Optional
-        >>> from typing_extensions import Literal
+        >>> from typing import Literal, Optional, Union
         >>> is_or_contains_literal(Literal[1, 2, 3])
         True
         >>> is_or_contains_literal(Union[int, Literal[1, 2]])
