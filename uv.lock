@@ -287,7 +287,7 @@ wheels = [
 
 [[package]]
 name = "objinspect"
-version = "1.0.1"
+version = "1.1.0"
 source = { editable = "." }
 dependencies = [
     { name = "docstring-parser" },
