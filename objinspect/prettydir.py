@@ -31,19 +31,30 @@ def _is_dunder(name: str) -> bool:
 
 def _try_inspect_attribute(attr: RuntimeValue) -> tuple[Function | Class | Method | None, bool]:
     try:
-        return inspect(attr), False
+        inspected = inspect(attr)
     except AttributeError:
         return None, True
     except (TypeError, ValueError):
         return None, False
 
+    if isinstance(inspected, Function):
+        return inspected, False
+
+    return inspected, True
+
+
+def _safe_getattr(obj: RuntimeValue, attr_name: str) -> tuple[bool, RuntimeValue]:
+    try:
+        return True, getattr(obj, attr_name)
+    except Exception:  # noqa: BLE001
+        return False, None
+
 
 def _collect_data(obj: RuntimeValue) -> defaultdict[str, dict[str, object]]:
     data: defaultdict[str, dict[str, object]] = defaultdict(dict)
     for attr_name in dir(obj):
-        try:
-            attr = getattr(obj, attr_name)
-        except AttributeError:
+        loaded, attr = _safe_getattr(obj, attr_name)
+        if not loaded:
             continue
 
         inspected_obj, is_variable = _try_inspect_attribute(attr)
@@ -99,7 +110,9 @@ def _collect_methods_of_type(
     return [
         member
         for member_name, member in members.items()
-        if member_name not in METHOD_SKIPS and isinstance(member, method_type)
+        if member_name not in METHOD_SKIPS
+        and isinstance(member, method_type)
+        and (method_type is not Function or not isinstance(member, Method))
     ]
 
 

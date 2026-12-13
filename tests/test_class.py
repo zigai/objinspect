@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import threading
 import types
 
 import pytest
@@ -370,3 +371,64 @@ def test_instance_shadowing_and_dynamic_bound_methods():
     cls = Class(instance, init=False)
     assert [method.name for method in cls.methods] == ["original", "dynamic"]
     assert cls.call_method("dynamic") == "original"
+
+
+def test_concurrent_class_init_runs_constructor_once():
+    entered = threading.Event()
+    release = threading.Event()
+    init_calls: list[str] = []
+
+    class Slow:
+        def __init__(self, label: str):
+            init_calls.append(label)
+            entered.set()
+            release.wait(timeout=5)
+            self.label = label
+
+        def get_label(self) -> str:
+            return self.label
+
+    cls = Class(Slow, init=False)
+    gate = threading.Barrier(2)
+    outcomes: list[tuple[str, str]] = []
+    lock = threading.Lock()
+
+    def worker(label: str):
+        gate.wait(timeout=5)
+        try:
+            cls.init(label)
+
+            with lock:
+                outcomes.append((label, "ok"))
+        except ValueError as e:
+            with lock:
+                outcomes.append((label, type(e).__name__))
+
+    threads = [threading.Thread(target=worker, args=(lbl,)) for lbl in ("first", "second")]
+    for t in threads:
+        t.start()
+
+    assert entered.wait(timeout=5)
+    release.set()
+
+    for t in threads:
+        t.join(timeout=5)
+
+    assert len(init_calls) == 1
+    assert sorted(status for _, status in outcomes) == ["ValueError", "ok"]
+    assert cls.is_initialized
+    assert cls.call_method("get_label") == init_calls[0]
+
+
+def test_class_as_str_plain_strips_ansi_from_docstrings():
+    class Noisy:
+        def run(self):
+            return None
+
+    Noisy.__doc__ = "Header \x1b[31mRED\x1b[0m"
+    Noisy.run.__doc__ = "Step \x1b[32mOK\x1b[0m"
+
+    rendered = Class(Noisy, init=False).as_str(color=False)
+    assert "\x1b" not in rendered
+    assert "Header RED" in rendered
+    assert "Step OK" in rendered

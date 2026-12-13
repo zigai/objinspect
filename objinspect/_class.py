@@ -3,6 +3,7 @@ from __future__ import annotations
 import builtins
 import functools
 import inspect
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import GetSetDescriptorType, MethodDescriptorType, WrapperDescriptorType
@@ -12,7 +13,7 @@ import docstring_parser
 from docstring_parser import Docstring
 from stdl.st import ForegroundColor, colored
 
-from objinspect.function import get_docstr_description, has_docstr
+from objinspect.function import get_docstr_description, has_docstr, sanitize_plain_text
 from objinspect.method import Method, MethodFilter
 from objinspect.parameter import Parameter
 from objinspect.typing import RuntimeValue
@@ -68,6 +69,7 @@ class Class:
     ) -> None:
         self.cls = cls
         self.skip_self = skip_self
+        self._init_lock = threading.RLock()
         self.receieved_instance = not inspect.isclass(cls)
 
         if self.receieved_instance:
@@ -110,15 +112,15 @@ class Class:
             ValueError: If the class is already initialized.
 
         """
-        if self.is_initialized:
-            raise ValueError(f"Class {self.cls} is already initialized")
+        with self._init_lock:
+            if self.is_initialized:
+                raise ValueError(f"Class {self.cls} is already initialized")
 
-        if callable(self.cls):
+            if not callable(self.cls):
+                raise TypeError(f"Cannot initialize object of type {type(self.cls)}")
+
             self.instance = self.cls(*args, **kwargs)
-        else:
-            raise TypeError(f"Cannot initialize object of type {type(self.cls)}")
-
-        self.is_initialized = True
+            self.is_initialized = True
 
     def call_method(
         self,
@@ -141,14 +143,19 @@ class Class:
             ValueError: If the class has not been initialized.
         """
         method_obj = self.get_method(method)
-        if not self.is_initialized and not (method_obj.is_static or method_obj.is_classmethod):
-            raise ValueError(f"Class {self.cls} is not initialized")
         if self.receieved_instance:
             return method_obj.call(*args, **kwargs)
+
         if method_obj.is_static or method_obj.is_classmethod:
             return method_obj.call(*args, **kwargs)
 
-        return method_obj.call(self.instance, *args, **kwargs)
+        with self._init_lock:
+            if not self.is_initialized:
+                raise ValueError(f"Class {self.cls} is not initialized")
+
+            instance = self.instance
+
+        return method_obj.call(instance, *args, **kwargs)
 
     async def call_method_async(
         self,
@@ -171,14 +178,19 @@ class Class:
             ValueError: If the class has not been initialized.
         """
         method_obj = self.get_method(method)
-        if not self.is_initialized and not (method_obj.is_static or method_obj.is_classmethod):
-            raise ValueError(f"Class {self.cls} is not initialized")
         if self.receieved_instance:
             return await method_obj.call_async(*args, **kwargs)
+
         if method_obj.is_static or method_obj.is_classmethod:
             return await method_obj.call_async(*args, **kwargs)
 
-        return await method_obj.call_async(self.instance, *args, **kwargs)
+        with self._init_lock:
+            if not self.is_initialized:
+                raise ValueError(f"Class {self.cls} is not initialized")
+
+            instance = self.instance
+
+        return await method_obj.call_async(instance, *args, **kwargs)
 
     def get_method(self, method: str | int) -> Method:
         """
@@ -259,7 +271,7 @@ class Class:
             if color:
                 string += "\n" + colored(self.description, theme.description)
             else:
-                string += "\n" + str(self.description)
+                string += "\n" + sanitize_plain_text(str(self.description), allow_newlines=True)
 
         if not len(self.methods):
             return string

@@ -46,7 +46,8 @@ class Parameter:
             infer_type (bool): Infer the type of the parameter based on its default value.
             **legacy_kwargs (object): Backward-compatible keyword support for `type=`.
         """
-        if "type" in legacy_kwargs:
+        type_provided = "type" in legacy_kwargs
+        if type_provided:
             if annotation is not EMPTY:
                 raise TypeError("'annotation' and legacy 'type' cannot both be provided.")
 
@@ -61,7 +62,7 @@ class Parameter:
         self.default = default
         self.description = description
         self.kind = kind
-        if infer_type and not self.is_typed:
+        if infer_type and not type_provided and not self.is_typed:
             self.type = self.get_infered_type()
 
     def __repr__(self) -> str:
@@ -122,18 +123,28 @@ class Parameter:
                 type_str = colored_type(self.type, style=TextStyle(theme.type), simplify=False)
             else:
                 type_str = type_name(self.type)
+
+            type_str = f": {type_str}"
         else:
             type_str = ""
 
-        default_str = f"{self.default}" if self.is_optional else ""
         if self.default is not EMPTY:
+            default_str = repr(self.default)
             if color:
                 default_str = colored(default_str, theme.default)
+
             default_str = f" = {default_str}"
         else:
             default_str = ""
 
-        name_str = self.name if not color else colored(self.name, theme.name)
+        prefix = ""
+        if self.kind == inspect.Parameter.VAR_POSITIONAL:
+            prefix = "*"
+        elif self.kind == inspect.Parameter.VAR_KEYWORD:
+            prefix = "**"
+
+        raw_name = f"{prefix}{self.name}"
+        name_str = raw_name if not color else colored(raw_name, theme.name)
 
         return f"{name_str}{type_str}{default_str}"
 

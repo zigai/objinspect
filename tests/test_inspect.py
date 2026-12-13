@@ -1,5 +1,8 @@
+import contextlib
 import functools
+import io
 import math
+from pathlib import Path
 
 from examples import (
     ExampleAsyncClass,
@@ -58,3 +61,67 @@ def test_inspect_partial_uses_wrapped_function_metadata():
 def test_prettydir_exports_are_available_from_package_root():
     assert callable(pdir)
     assert callable(prettydir)
+
+
+def test_inspect_local_class_method_is_classified_as_method():
+    def make_local():
+        def plain_local(x: int) -> int:
+            return x
+
+        class Local:
+            def meth(self, a: int) -> int:
+                return a
+
+            @staticmethod
+            def smeth(a: int) -> int:
+                return a
+
+            class Nested:
+                def nmeth(self) -> int:
+                    return 1
+
+        return Local, plain_local
+
+    Local, plain_local = make_local()
+    assert isinstance(inspect(Local.meth), Method)
+    assert isinstance(inspect(Local.smeth), Method)
+    assert isinstance(inspect(Local.Nested.nmeth), Method)
+    assert type(inspect(plain_local)) is Function
+
+
+def test_prettydir_separates_variables_methods_and_functions_and_skips_errors():
+    class Settings:
+        retries = 3
+        label = "ready"
+
+        def run(self):
+            return None
+
+        @property
+        def broken(self):
+            raise RuntimeError("detached instance")
+
+    buf = io.StringIO()
+    with contextlib.redirect_stdout(buf):
+        pdir(Settings(), color=False)
+
+    out = buf.getvalue()
+    assert "Variables:" in out
+    assert "retries = 3" in out
+    assert "label = 'ready'" in out
+    assert "Methods:" in out
+    assert "Functions:" not in out
+    assert out.count("run") == 1
+
+    mod_buf = io.StringIO()
+    with contextlib.redirect_stdout(mod_buf):
+        pdir(math, color=False)
+
+    mod_out = mod_buf.getvalue()
+    assert "Functions:" in mod_out
+    assert "Variables:" in mod_out
+    assert "pi =" in mod_out
+
+
+def test_py_typed_marker_present():
+    assert (Path(__file__).resolve().parent.parent / "objinspect" / "py.typed").is_file()

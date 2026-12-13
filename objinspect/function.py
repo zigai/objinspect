@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import functools
 import inspect
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from types import NoneType
@@ -9,13 +10,26 @@ from typing import TypeAlias
 
 import docstring_parser
 from docstring_parser import Docstring
-from stdl.st import ForegroundColor, ansi_ljust, colored
+from stdl.st import ForegroundColor, ansi_ljust, ansi_strip, colored
 
 from objinspect.constants import EMPTY
 from objinspect.parameter import Parameter
 from objinspect.typing import RuntimeValue, type_name
 
 ParameterMap: TypeAlias = dict[str, Parameter]
+_WHITESPACE_CONTROL_RE = re.compile(r"[\r\n\t]+")
+_CONTROL_CHARS_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_CONTROL_CHARS_MULTILINE_RE = re.compile(r"[\x00-\x09\x0b-\x1f\x7f-\x9f]")
+
+
+def sanitize_plain_text(text: str, *, allow_newlines: bool = False) -> str:
+    cleaned = ansi_strip(text)
+    if allow_newlines:
+        return _CONTROL_CHARS_MULTILINE_RE.sub("", cleaned)
+
+    cleaned = _WHITESPACE_CONTROL_RE.sub(" ", cleaned)
+
+    return _CONTROL_CHARS_RE.sub("", cleaned)
 
 
 def _partial_target(func: Callable[..., RuntimeValue]) -> Callable[..., RuntimeValue]:
@@ -179,11 +193,14 @@ class Function:
         params: str = ", ".join([i.as_str(color=color) for i in self.params])
         if color:
             params = colored("(", theme.bracket) + params + colored(")", theme.bracket)
+        else:
+            params = f"({params})"
 
         if self.return_type is not EMPTY and self.return_type is not None:  # type: ignore[comparison-overlap]
             return_str: str = type_name(self.return_type)
             if color:
                 return_str = colored(return_str, theme.ret)
+
             return_str = " -> " + return_str
         else:
             return_str = ""
@@ -192,9 +209,11 @@ class Function:
 
         if description and self.description:
             string = ansi_ljust(string, ljust)
-            description_str = f" # {self.description}"
+
             if color:
-                description_str = colored(description_str, theme.description)
+                description_str = colored(f" # {self.description}", theme.description)
+            else:
+                description_str = f" # {sanitize_plain_text(self.description)}"
 
             string += description_str
 

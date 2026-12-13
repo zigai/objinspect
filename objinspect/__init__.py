@@ -1,4 +1,5 @@
 import functools
+import gc
 import inspect as inspect_module
 from collections.abc import Callable
 
@@ -96,6 +97,49 @@ def inspect(
     )
 
 
+def _matches_owner_class(
+    owner: object,
+    owner_qualname: str,
+    method: Callable[..., RuntimeValue],
+    attr_name: str,
+) -> bool:
+    if not isinstance(owner, type):
+        return False
+    if getattr(owner, "__qualname__", None) != owner_qualname:
+        return False
+
+    entry = owner.__dict__.get(attr_name)
+    if entry is method:
+        return True
+    if isinstance(entry, (staticmethod, classmethod)):
+        return entry.__func__ is method
+
+    return False
+
+
+def _find_local_owner_class(
+    method: Callable[..., RuntimeValue],
+    owner_qualname: str,
+) -> type | None:
+    attr_name = getattr(method, "__name__", None)
+    if not isinstance(attr_name, str):
+        return None
+
+    for ref in gc.get_referrers(method):
+        candidate_dicts: list[dict[object, object]] = []
+        if isinstance(ref, dict):
+            candidate_dicts.append(ref)
+        elif isinstance(ref, (staticmethod, classmethod)):
+            candidate_dicts.extend(r for r in gc.get_referrers(ref) if isinstance(r, dict))
+
+        for candidate_dict in candidate_dicts:
+            for owner in gc.get_referrers(candidate_dict):
+                if _matches_owner_class(owner, owner_qualname, method, attr_name):
+                    return owner
+
+    return None
+
+
 def get_class_from_method(method: Callable[..., RuntimeValue]) -> type | None:
     """
     Get the class that defines a given method.
@@ -111,21 +155,27 @@ def get_class_from_method(method: Callable[..., RuntimeValue]) -> type | None:
         return objclass
 
     qualname = getattr(method, "__qualname__", "")
+    if "." not in qualname:
+        return None
+
+    parts = qualname.split(".")
+    if parts[-2] == "<locals>":
+        return None
+
     module = inspect_module.getmodule(method)
-    if "." in qualname:
-        parts = qualname.split(".")
-        if module:
-            cls = module
-            for part in parts[:-1]:
-                if hasattr(cls, part):
-                    cls = getattr(cls, part)
-                else:
-                    return None
+    if module:
+        cls: object = module
+        for part in parts[:-1]:
+            if hasattr(cls, part):
+                cls = getattr(cls, part)
+            else:
+                cls = None
+                break
 
-            if isinstance(cls, type) and method.__name__ in cls.__dict__:
-                return cls
+        if isinstance(cls, type) and method.__name__ in cls.__dict__:
+            return cls
 
-    return None
+    return _find_local_owner_class(method, ".".join(parts[:-1]))
 
 
 from objinspect.prettydir import pdir, prettydir

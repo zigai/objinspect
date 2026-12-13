@@ -1,13 +1,99 @@
+import re
 import types
 import typing
 from collections import defaultdict, deque
-from collections.abc import Hashable, Iterable, Mapping
+from collections.abc import Callable, Hashable, Iterable, Mapping
 from enum import EnumMeta
 from typing import TypeAlias, TypeGuard
 
 UNION_ORIGINS = {typing.Union, types.UnionType}
 RuntimeValue: TypeAlias = object | type
 TypeAnnotation: TypeAlias = object | type
+_STRING_ANNOTATION_PATTERN = re.compile(
+    r"""('(?:\\.|[^'\\])*'|"(?:\\.|[^"\\])*"|\.\.\.)|(?:\b[A-Za-z_]\w*\.)+([A-Za-z_]\w*)"""
+)
+
+
+def _strip_module_paths(text: str) -> str:
+    def _replace(match: re.Match[str]) -> str:
+        if match.group(1) is not None:
+            return match.group(1)
+
+        return match.group(2)
+
+    return _STRING_ANNOTATION_PATTERN.sub(_replace, text)
+
+
+def _split_top_level(text: str, separator: str) -> list[str]:
+    parts: list[str] = []
+    current: list[str] = []
+    depth = 0
+    quote: str | None = None
+    escaped = False
+
+    for char in text:
+        if quote is not None:
+            current.append(char)
+
+            if escaped:
+                escaped = False
+            elif char == "\\":
+                escaped = True
+            elif char == quote:
+                quote = None
+
+            continue
+
+        if char in {"'", '"'}:
+            quote = char
+            current.append(char)
+            continue
+
+        if char in "([{":
+            depth += 1
+            current.append(char)
+            continue
+
+        if char in ")]}":
+            depth = max(0, depth - 1)
+            current.append(char)
+            continue
+
+        if depth == 0 and char == separator:
+            parts.append("".join(current).strip())
+            current.clear()
+            continue
+
+        current.append(char)
+
+    parts.append("".join(current).strip())
+
+    return parts
+
+
+def _simplify_brackets(text: str) -> str:
+    bracket_start = text.find("[")
+    if bracket_start == -1 or not text.endswith("]"):
+        return text
+
+    prefix = text[:bracket_start]
+    if prefix == "Literal":
+        return text
+
+    inner = text[bracket_start + 1 : -1]
+    simplified_args = [simplified_type_name(arg) for arg in _split_top_level(inner, ",")]
+    return f"{prefix}[{', '.join(simplified_args)}]"
+
+
+def _unwrap_annotated(t: TypeAnnotation) -> TypeAnnotation:
+    while typing.get_origin(t) is typing.Annotated:
+        args = typing.get_args(t)
+        if not args:
+            break
+
+        t = args[0]
+
+    return t
 
 
 def _flatten_union_args(t: TypeAnnotation) -> list[TypeAnnotation]:
@@ -22,6 +108,48 @@ def _flatten_union_args(t: TypeAnnotation) -> list[TypeAnnotation]:
     return flattened
 
 
+def _format_generic_type_name(t: TypeAnnotation, origin: TypeAnnotation) -> str:
+    args = typing.get_args(t)
+    base_name = getattr(t, "_name", None) or type_name(origin)
+
+    if origin is typing.Literal:
+        args_str = ", ".join(repr(arg) for arg in args)
+        return f"{base_name}[{args_str}]"
+
+    if origin is typing.Annotated and args:
+        underlying = type_name(args[0])
+        metadata = ", ".join(repr(item) for item in args[1:])
+        if metadata:
+            return f"{base_name}[{underlying}, {metadata}]"
+
+        return f"{base_name}[{underlying}]"
+
+    if origin is Callable and len(args) == 2 and isinstance(args[0], list):
+        param_types = ", ".join(type_name(arg) for arg in args[0])
+        return f"{base_name}[[{param_types}], {type_name(args[1])}]"
+
+    if args:
+        args_str = ", ".join(type_name(arg) for arg in args)
+        return f"{base_name}[{args_str}]"
+
+    return str(base_name)
+
+
+def _simple_type_name(t: TypeAnnotation) -> str:
+    if isinstance(t, type):
+        return t.__name__
+
+    name = getattr(t, "_name", None) or getattr(t, "__name__", None)
+    if isinstance(name, str):
+        return name
+
+    type_str = repr(t)
+    if "<class '" in type_str:
+        type_str = type_str.split("'")[1]
+
+    return type_str.split(".")[-1]
+
+
 def type_name(t: TypeAnnotation) -> str:
     """
     Convert a Python type to its string representation (without the module name).
@@ -34,31 +162,49 @@ def type_name(t: TypeAnnotation) -> str:
 
     Example:
         ```python
-        >>> type_to_str(datetime.datetime)
+        >>> import datetime
+        >>> type_name(datetime.datetime)
         'datetime'
-        >>> type_to_str(int)
+        >>> type_name(int)
         'int'
         ```
     """
+    if t is Ellipsis:
+        return "..."
+
+    if isinstance(t, typing.ForwardRef):
+        return type_name(t.__forward_arg__)
+
+    if isinstance(t, str):
+        return _strip_module_paths(t.strip())
+
     if is_union_type(t):
         union_args = _flatten_union_args(t) or (t,)
         return " | ".join(type_name(arg) for arg in union_args)
 
-    type_str = repr(t)
-    if "<class '" in type_str:
-        type_str = type_str.split("'")[1]
+    origin = typing.get_origin(t)
+    if origin is not None:
+        return _format_generic_type_name(t, origin)
 
-    return type_str.split(".")[-1]
+    return _simple_type_name(t)
 
 
 def simplified_type_name(name: str) -> str:
     """Simplifies the type name by removing module paths and optional "None" union."""
-    name = name.rsplit(".", maxsplit=1)[-1]
-    if "| None" in name:
-        name = name.replace("| None", "").strip()
-        name += "?"
+    cleaned = _strip_module_paths(name.strip())
+    parts = _split_top_level(cleaned, "|")
+    if len(parts) > 1:
+        simplified_parts = [_simplify_brackets(part) for part in parts]
+        non_none = [part for part in simplified_parts if part not in {"None", "NoneType"}]
+        if len(non_none) < len(simplified_parts) and non_none:
+            if len(non_none) == 1:
+                return f"{non_none[0]}?"
 
-    return name
+            return f"({' | '.join(non_none)})?"
+
+        return " | ".join(simplified_parts)
+
+    return _simplify_brackets(cleaned)
 
 
 def is_generic_alias(t: TypeAnnotation) -> bool:
@@ -143,6 +289,7 @@ def is_iterable_type(t: TypeAnnotation) -> bool:
         typing.MutableMapping,
         typing.MutableSequence,
     ]
+    t = _unwrap_annotated(t)
     origin = typing.get_origin(t)
     if origin is not None:
         t = origin
@@ -182,6 +329,7 @@ def is_mapping_type(t: TypeAnnotation) -> bool:
         typing.OrderedDict,
         typing.ChainMap,
     ]
+    t = _unwrap_annotated(t)
     origin = typing.get_origin(t)
     if origin is not None:
         t = origin
@@ -201,12 +349,13 @@ def type_simplified(t: TypeAnnotation) -> TypeAnnotation | tuple[TypeAnnotation,
 
     Example:
         ```python
-        >>> type_simplify(list[str])
+        >>> type_simplified(list[str])
         <class 'list'>
-        >>> type_simplify(float | list[str])
+        >>> type_simplified(float | list[str])
         (<class 'float'>, <class 'list'>)
         ```
     """
+    t = _unwrap_annotated(t)
     origin = type_origin(t)
     if origin is None:
         return t
@@ -264,7 +413,7 @@ def is_direct_literal(t: TypeAnnotation) -> bool:
 
     Example:
         ```python
-        >>> from typing import Literal
+        >>> from typing import Literal, Union
         >>> is_direct_literal(Literal[1, 2, 3])
         True
         >>> is_direct_literal(Literal)
@@ -306,12 +455,26 @@ def is_or_contains_literal(t: TypeAnnotation) -> bool:
 
 def get_literal_choices(literal_t: TypeAnnotation) -> tuple[Hashable, ...]:
     """Get the options of a Python Literal."""
+    literal_t = _unwrap_annotated(literal_t)
     if is_direct_literal(literal_t):
         return typing.get_args(literal_t)
 
+    if is_union_type(literal_t):
+        choices: list[Hashable] = []
+        found = False
+        for arg in _flatten_union_args(literal_t):
+            unwrapped = _unwrap_annotated(arg)
+            if is_direct_literal(unwrapped):
+                found = True
+                choices.extend(typing.get_args(unwrapped))
+
+        if found:
+            return tuple(choices)
+
     for i in typing.get_args(literal_t):
-        if is_direct_literal(i):
-            return typing.get_args(i)
+        unwrapped = _unwrap_annotated(i)
+        if is_direct_literal(unwrapped):
+            return typing.get_args(unwrapped)
 
     raise ValueError(f"{literal_t} is not a literal")
 
@@ -334,22 +497,26 @@ def get_choices(t: TypeAnnotation) -> tuple[Hashable, ...] | None:
     Will also work with a Union type that contains Literal or Enum types.
     Returns None if the type is not a Literal or Enum.
     """
-    if is_or_contains_literal(t):
+    t = _unwrap_annotated(t)
+    if is_direct_literal(t):
         return get_literal_choices(t)
 
     if is_enum(t):
         return get_enum_choices(t)
 
     if is_union_type(t):
-        args = type_args(t)
         choices: list[Hashable] = []
-        for i in args:
-            if is_enum(i):
-                choices.extend(get_enum_choices(i))
-            elif is_or_contains_literal(i):
-                choices.extend(get_literal_choices(i))
+        has_choice_member = False
+        for member in _flatten_union_args(t):
+            member_choices = get_choices(member)
+            if member_choices is not None:
+                has_choice_member = True
+                choices.extend(member_choices)
 
-        return tuple(choices)
+        if has_choice_member:
+            return tuple(choices)
+
+        return None
 
     return None
 
@@ -360,10 +527,10 @@ def type_origin(t: TypeAnnotation) -> TypeAnnotation | None:
 
     Example:
         ```python
-        >>> type_args(list[list[str]])
+        >>> type_origin(list[list[str]])
         <class 'list'>
-        >>> type_origin(float | int)
-        <class 'types.UnionType'>
+        >>> type_origin(dict[str, int])
+        <class 'dict'>
         ```
     """
     return typing.get_origin(t)
@@ -389,6 +556,7 @@ def type_args(t: TypeAnnotation) -> tuple[TypeAnnotation, ...]:
 __all__ = [
     "RuntimeValue",
     "TypeAnnotation",
+    "get_choices",
     "get_enum_choices",
     "get_literal_choices",
     "is_direct_literal",

@@ -1,4 +1,6 @@
 import inspect
+import math
+import textwrap
 from collections.abc import Callable
 from types import FunctionType
 from typing import TypeAlias
@@ -73,63 +75,197 @@ def get_uninherited_methods(cls: type) -> list[str]:
     ]
 
 
-ArgumentDef: TypeAlias = tuple[TypeAnnotation] | tuple[TypeAnnotation, RuntimeValue]
+ParameterKind: TypeAlias = inspect._ParameterKind  # noqa: SLF001
+ArgumentDef: TypeAlias = (
+    tuple[TypeAnnotation]
+    | tuple[TypeAnnotation, RuntimeValue]
+    | tuple[TypeAnnotation, RuntimeValue, ParameterKind]
+)
+_VALID_PARAMETER_KINDS = {
+    inspect.Parameter.POSITIONAL_ONLY,
+    inspect.Parameter.POSITIONAL_OR_KEYWORD,
+    inspect.Parameter.VAR_POSITIONAL,
+    inspect.Parameter.KEYWORD_ONLY,
+    inspect.Parameter.VAR_KEYWORD,
+}
 
 
-def _parse_argument_def(name: str, arg_def: ArgumentDef) -> tuple[TypeAnnotation, RuntimeValue]:
-    if len(arg_def) == 2:
-        return arg_def
+def _is_literal_default(value: RuntimeValue) -> bool:
+    if value is None or type(value) in {bool, int, str, bytes}:
+        return True
+    if type(value) is float:
+        return math.isfinite(value)
+
+    return False
+
+
+def _parse_argument_def(
+    name: str,
+    arg_def: ArgumentDef,
+) -> tuple[str, TypeAnnotation, RuntimeValue, ParameterKind]:
+    if name.startswith("**"):
+        clean_name = name[2:]
+        inferred_kind = inspect.Parameter.VAR_KEYWORD
+    elif name.startswith("*"):
+        clean_name = name[1:]
+        inferred_kind = inspect.Parameter.VAR_POSITIONAL
+    else:
+        clean_name = name
+        inferred_kind = inspect.Parameter.POSITIONAL_OR_KEYWORD
+
     if len(arg_def) == 1:
-        return arg_def[0], EMPTY
+        arg_type, default, kind = arg_def[0], EMPTY, inferred_kind
+    elif len(arg_def) == 2:
+        arg_type, default, kind = arg_def[0], arg_def[1], inferred_kind
+    elif len(arg_def) == 3:
+        arg_type, default, kind = arg_def
+        if inferred_kind not in {inspect.Parameter.POSITIONAL_OR_KEYWORD, kind}:
+            raise ValueError(
+                f"Conflicting parameter kind for {name!r}: prefix implies {inferred_kind.name}, got {kind!r}"
+            )
+    else:
+        raise ValueError(f"Invalid annotations for argument {name}: {arg_def}")
 
-    raise ValueError(f"Invalid annotations for argument {name}: {arg_def}")
+    if kind not in _VALID_PARAMETER_KINDS:
+        raise ValueError(f"Unsupported parameter kind for {clean_name!r}: {kind!r}")
+
+    if not isinstance(kind, inspect._ParameterKind):  # noqa: SLF001
+        kind = inspect._ParameterKind(kind)  # noqa: SLF001
+
+    return clean_name, arg_type, default, kind
 
 
-def _build_argument_signature(args: dict[str, ArgumentDef]) -> str:
+def _validate_argument_transition(
+    clean_name: str,
+    default: RuntimeValue,
+    kind: ParameterKind,
+    *,
+    max_kind: ParameterKind,
+    seen_defaulted_positional: bool,
+    seen_var_positional: bool,
+    seen_var_keyword: bool,
+) -> tuple[bool, bool, bool]:
+    if seen_var_keyword:
+        raise ValueError(f"Parameter {clean_name!r} cannot follow **var_keyword parameter")
+
+    if kind < max_kind:
+        raise ValueError(
+            f"Parameter {clean_name!r} ({kind.name}) cannot follow {max_kind.name} parameter"
+        )
+
+    if kind in {inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD}:
+        if default is EMPTY and seen_defaulted_positional:
+            raise ValueError(f"Non-default parameter {clean_name!r} follows default parameter")
+
+        seen_defaulted_positional = seen_defaulted_positional or default is not EMPTY
+    elif kind == inspect.Parameter.VAR_POSITIONAL:
+        if seen_var_positional:
+            raise ValueError(f"Duplicate *args parameter {clean_name!r}")
+        if default is not EMPTY:
+            raise ValueError(f"Var-positional parameter {clean_name!r} cannot have a default")
+
+        seen_var_positional = True
+    elif kind == inspect.Parameter.VAR_KEYWORD:
+        if default is not EMPTY:
+            raise ValueError(f"Var-keyword parameter {clean_name!r} cannot have a default")
+
+        seen_var_keyword = True
+
+    return seen_defaulted_positional, seen_var_positional, seen_var_keyword
+
+
+def _parse_arguments(
+    args: dict[str, ArgumentDef],
+) -> list[tuple[str, TypeAnnotation, RuntimeValue, ParameterKind]]:
+    parsed: list[tuple[str, TypeAnnotation, RuntimeValue, ParameterKind]] = []
+    seen_names: set[str] = set()
+    max_kind = inspect.Parameter.POSITIONAL_ONLY
+    seen_defaulted_positional = False
+    seen_var_positional = False
+    seen_var_keyword = False
+
+    for raw_name, arg_def in args.items():
+        clean_name, arg_type, default, kind = _parse_argument_def(raw_name, arg_def)
+        if clean_name in seen_names:
+            raise ValueError(f"Duplicate parameter name: {clean_name!r}")
+
+        seen_names.add(clean_name)
+        seen_defaulted_positional, seen_var_positional, seen_var_keyword = (
+            _validate_argument_transition(
+                clean_name,
+                default,
+                kind,
+                max_kind=max_kind,
+                seen_defaulted_positional=seen_defaulted_positional,
+                seen_var_positional=seen_var_positional,
+                seen_var_keyword=seen_var_keyword,
+            )
+        )
+        max_kind = kind
+        parsed.append((clean_name, arg_type, default, kind))
+
+    return parsed
+
+
+def _build_argument_signature(
+    parsed_args: list[tuple[str, TypeAnnotation, RuntimeValue, ParameterKind]],
+) -> str:
     arg_str: list[str] = []
-    for arg_name, arg_def in args.items():
-        arg_type, default = _parse_argument_def(arg_name, arg_def)
+    seen_pos_only = False
+    emitted_slash = False
+    emitted_star = False
 
-        if arg_type is EMPTY:
-            arg_repr = arg_name
-        elif isinstance(arg_type, type):
-            arg_repr = f"{arg_name}: {arg_type.__name__}"
+    for arg_name, _arg_type, default, kind in parsed_args:
+        if seen_pos_only and not emitted_slash and kind != inspect.Parameter.POSITIONAL_ONLY:
+            arg_str.append("/")
+            emitted_slash = True
+
+        if kind == inspect.Parameter.POSITIONAL_ONLY:
+            seen_pos_only = True
+        elif kind == inspect.Parameter.KEYWORD_ONLY and not emitted_star:
+            arg_str.append("*")
+            emitted_star = True
+
+        if kind == inspect.Parameter.VAR_POSITIONAL:
+            arg_repr = f"*{arg_name}"
+            emitted_star = True
+        elif kind == inspect.Parameter.VAR_KEYWORD:
+            arg_repr = f"**{arg_name}"
         else:
-            arg_repr = f"{arg_name}: {type_name(arg_type)}"
+            arg_repr = arg_name
 
         if default is not EMPTY:
-            arg_repr += f" = {default!r}"
+            default_repr = repr(default) if _is_literal_default(default) else "None"
+            arg_repr += f" = {default_repr}"
+
         arg_str.append(arg_repr)
 
+    if seen_pos_only and not emitted_slash:
+        arg_str.append("/")
+
     return ", ".join(arg_str)
-
-
-def _build_return_signature(return_type: TypeAnnotation) -> str:
-    if return_type is EMPTY:
-        return ""
-    if return_type is None:
-        return " -> None"
-    if hasattr(return_type, "__name__"):
-        return f" -> {return_type.__name__}"
-
-    return ""
 
 
 def _build_function_source(
     *,
     name: str,
-    args: dict[str, ArgumentDef],
+    parsed_args: list[tuple[str, TypeAnnotation, RuntimeValue, ParameterKind]],
     body: str | list[str],
-    return_type: TypeAnnotation,
     docstring: str | None,
 ) -> str:
-    arg_str_final = _build_argument_signature(args)
-    body_str = "\n    ".join(body) if isinstance(body, list) else body
-    function_source = f"def {name}({arg_str_final})"
-    function_source += _build_return_signature(return_type)
-    function_source += ":"
+    arg_str_final = _build_argument_signature(parsed_args)
+
+    if isinstance(body, str):
+        body_lines = textwrap.dedent(body).strip("\n").splitlines()
+        if not body_lines:
+            body_lines = [body]
+    else:
+        body_lines = body
+
+    body_str = "\n    ".join(body_lines)
+    function_source = f"def {name}({arg_str_final}):"
     if docstring:
-        function_source += f'\n    """{docstring}"""'
+        function_source += f"\n    {docstring!r}"
 
     function_source += f"\n    {body_str}"
 
@@ -149,7 +285,7 @@ def create_function(
 
     Args:
         name (str): The name of the function.
-        args (dict): A dictionary mapping argument names to tuples of the argument type and default value.
+        args (dict): A dictionary mapping argument names to tuples of `(type,)`, `(type, default)`, or `(type, default, kind)`.
         body (str | list): The body of the function. If a string, it will be split by newlines.
         globs (dict): The globals to use when executing the function.
         return_type (Any, optional): The return type of the function.
@@ -174,22 +310,42 @@ def create_function(
         4
         ```
     """
+    parsed_args = _parse_arguments(args)
     func_str = _build_function_source(
         name=name,
-        args=args,
+        parsed_args=parsed_args,
         body=body,
-        return_type=return_type,
         docstring=docstring,
     )
     code_obj = compile(func_str, "<string>", "exec")
-    exec(code_obj, globs)  # noqa: S102  # required for runtime function definition
-    func = globs[name]
+    local_ns: dict[str, object] = {}
+    exec(code_obj, globs, local_ns)  # noqa: S102  # required for runtime function definition
+    func = local_ns[name]
     if not isinstance(func, FunctionType):
         raise TypeError(f"Expected generated function {name!r}, got {type(func)!r}")
 
-    func.__annotations__ = {arg: annotation[0] for arg, annotation in args.items()}
+    annotations: dict[str, object] = {}
+    pos_defaults: list[RuntimeValue] = []
+    kw_defaults: dict[str, RuntimeValue] = {}
+    for arg_name, arg_type, default, kind in parsed_args:
+        if arg_type is not EMPTY:
+            annotations[arg_name] = arg_type
+
+        if default is not EMPTY:
+            if kind in {
+                inspect.Parameter.POSITIONAL_ONLY,
+                inspect.Parameter.POSITIONAL_OR_KEYWORD,
+            }:
+                pos_defaults.append(default)
+            elif kind == inspect.Parameter.KEYWORD_ONLY:
+                kw_defaults[arg_name] = default
+
     if return_type is not EMPTY:
-        func.__annotations__["return"] = return_type
+        annotations["return"] = return_type
+
+    func.__annotations__ = annotations
+    func.__defaults__ = tuple(pos_defaults) if pos_defaults else None
+    func.__kwdefaults__ = kw_defaults or None
 
     return func
 
@@ -216,13 +372,16 @@ def colored_type(
     current_segment: list[str] = []
     for char in text:
         if char in NO_COLOR_CHARS:
-            colored_segments.append(with_style("".join(current_segment), style))
-            current_segment.clear()
+            if current_segment:
+                colored_segments.append(with_style("".join(current_segment), style))
+                current_segment.clear()
+
             colored_segments.append(char)
         else:
             current_segment.append(char)
 
-    colored_segments.append(with_style("".join(current_segment), style))
+    if current_segment:
+        colored_segments.append(with_style("".join(current_segment), style))
 
     return "".join(colored_segments)
 

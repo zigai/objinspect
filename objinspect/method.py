@@ -4,6 +4,7 @@ from collections.abc import Callable
 from inspect import _ParameterKind
 
 from objinspect.function import Function
+from objinspect.parameter import Parameter
 from objinspect.typing import RuntimeValue
 
 
@@ -169,18 +170,87 @@ class MethodFilter:
         return [i for i in methods if self.check(i)]
 
 
+def _last_forced_positional_index(
+    params: list[Parameter],
+    func_args: dict[str, RuntimeValue],
+) -> int:
+    last_index = -1
+    for idx, param in enumerate(params):
+        if param.kind == _ParameterKind.POSITIONAL_ONLY and param.name in func_args:
+            last_index = idx
+        elif param.kind == _ParameterKind.VAR_POSITIONAL and param.name in func_args:
+            var_pos = func_args[param.name]
+            if not isinstance(var_pos, (tuple, list)) or len(var_pos) > 0:
+                last_index = idx
+
+    return last_index
+
+
+def _append_positional_param(
+    param: Parameter,
+    func_args: dict[str, RuntimeValue],
+    args: list[RuntimeValue],
+) -> None:
+    if param.kind == _ParameterKind.VAR_POSITIONAL:
+        if param.name not in func_args:
+            return
+
+        var_pos = func_args[param.name]
+        if isinstance(var_pos, (tuple, list)):
+            args.extend(var_pos)
+        else:
+            args.append(var_pos)
+
+        return
+
+    if param.name in func_args:
+        args.append(func_args[param.name])
+    elif param.has_default:
+        args.append(param.default)
+    else:
+        raise KeyError(param.name)
+
+
 def split_args_kwargs(
     func_args: dict[str, RuntimeValue],
     func: Function | Method,
 ) -> tuple[tuple[RuntimeValue, ...], dict[str, RuntimeValue]]:
     """Split the arguments passed to a function into positional and keyword arguments."""
+    params = func.params
+    positional_kinds = {
+        _ParameterKind.POSITIONAL_ONLY,
+        _ParameterKind.POSITIONAL_OR_KEYWORD,
+        _ParameterKind.VAR_POSITIONAL,
+    }
+    force_positional_until = _last_forced_positional_index(params, func_args)
+
     args: list[RuntimeValue] = []
     kwargs: dict[str, RuntimeValue] = {}
-    for param in func.params:
-        if param.kind == _ParameterKind.POSITIONAL_ONLY:
-            args.append(func_args[param.name])
-        else:
+    for idx, param in enumerate(params):
+        if param.kind in positional_kinds and idx <= force_positional_until:
+            _append_positional_param(param, func_args, args)
+            continue
+
+        if param.kind == _ParameterKind.VAR_POSITIONAL:
+            continue
+
+        if param.kind == _ParameterKind.VAR_KEYWORD:
+            if param.name not in func_args:
+                continue
+
+            var_kw = func_args[param.name]
+            if not isinstance(var_kw, dict):
+                raise TypeError(f"Expected dict for **{param.name}, got {type(var_kw)!r}")
+
+            for key, value in var_kw.items():
+                kwargs.setdefault(key, value)
+
+            continue
+
+        if param.name in func_args:
             kwargs[param.name] = func_args[param.name]
+        elif param.is_required:
+            raise KeyError(param.name)
 
     return tuple(args), kwargs
 

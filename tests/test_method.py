@@ -1,7 +1,8 @@
 from examples import ExampleAsyncClass, ExampleClassC
 
 from objinspect import Class
-from objinspect.method import Method, MethodFilter
+from objinspect.function import Function
+from objinspect.method import Method, MethodFilter, split_args_kwargs
 
 
 def test_method():
@@ -87,3 +88,30 @@ def test_async_methods():
     assert Method(ExampleAsyncClass.async_class_method, ExampleAsyncClass).is_coroutine
     assert Method(ExampleAsyncClass.async_static_method, ExampleAsyncClass).is_static
     assert Method(ExampleAsyncClass.async_class_method, ExampleAsyncClass).is_classmethod
+
+
+def test_split_args_kwargs_handles_variadics_and_defaults():
+    def call(first, second=2, *args: object, third=3, **kwargs):
+        return (first, second, args, third, kwargs)
+
+    func = Function(call)
+    full = {"first": 1, "second": 2, "args": (4, 5), "third": 3, "kwargs": {"extra": 6}}
+    args, kwargs = split_args_kwargs(full, func)
+    assert call(*args, **kwargs) == (1, 2, (4, 5), 3, {"extra": 6})
+
+    partial = {"first": 1, "args": (4, 5), "kwargs": {"extra": 6}}
+    args, kwargs = split_args_kwargs(partial, func)
+    assert call(*args, **kwargs) == (1, 2, (4, 5), 3, {"extra": 6})
+
+    minimal = {"first": 1}
+    args, kwargs = split_args_kwargs(minimal, func)
+    assert call(*args, **kwargs) == (1, 2, (), 3, {})
+
+
+def test_split_args_kwargs_handles_positional_only_and_kw_only():
+    def pos_only(a, b=2, /, c=3, *, d=4):
+        return (a, b, c, d)
+
+    func = Function(pos_only)
+    args, kwargs = split_args_kwargs({"a": 1, "c": 30}, func)
+    assert pos_only(*args, **kwargs) == (1, 2, 30, 4)

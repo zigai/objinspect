@@ -1,11 +1,27 @@
+import datetime
+import pathlib
 import typing
 from collections import OrderedDict, defaultdict
 from enum import Enum, Flag, auto
-from typing import Any, DefaultDict, Dict, List, Literal, Set, Tuple, Union
+from typing import (
+    Annotated,
+    Any,
+    Callable,
+    DefaultDict,
+    Dict,
+    List,
+    Literal,
+    Optional,
+    Set,
+    Tuple,
+    Union,
+)
 
 import pytest
+from stdl.st import TextStyle, ansi_strip
 
 from objinspect.typing import (
+    get_choices,
     get_enum_choices,
     get_literal_choices,
     is_direct_literal,
@@ -16,9 +32,11 @@ from objinspect.typing import (
     is_or_contains_literal,
     is_union_type,
     literal_contains,
+    simplified_type_name,
     type_name,
     type_simplified,
 )
+from objinspect.util import colored_type
 
 
 class TestIsDirectLiteral:
@@ -466,3 +484,79 @@ def test_is_enum_with_custom_objects():
 
     with pytest.raises(TypeError):
         get_enum_choices(custom_obj)
+
+
+def test_type_name_preserves_generics_and_strips_module_paths():
+    class Widget:
+        pass
+
+    assert type_name(list[Widget]) == "list[Widget]"
+    assert type_name(list[pathlib.Path]) == "list[Path]"
+    assert type_name(tuple[int, ...]) == "tuple[int, ...]"
+    assert type_name(Callable[..., int]) == "Callable[..., int]"
+    assert type_name(Callable[[int, pathlib.Path], Widget]) == "Callable[[int, Path], Widget]"
+    assert type_name(dict[str, list[Widget]]) == "dict[str, list[Widget]]"
+    assert type_name(Literal["a.b", 1]) == "Literal['a.b', 1]"
+
+
+def test_type_name_string_annotations_and_forward_refs():
+    assert type_name("datetime.datetime") == "datetime"
+    assert type_name("bool") == "bool"
+    assert type_name("list[pkg.sub.Widget]") == "list[Widget]"
+    assert type_name("tuple[int, ...]") == "tuple[int, ...]"
+    assert type_name(typing.ForwardRef("datetime.date")) == "date"
+    assert type_name(datetime.datetime) == "datetime"
+
+
+def test_simplified_type_name_handles_optional_and_multi_unions():
+    assert simplified_type_name(type_name(int | None)) == "int?"
+    assert simplified_type_name(type_name(None | int)) == "int?"
+    assert simplified_type_name(type_name(int | None | str)) == "(int | str)?"
+    assert simplified_type_name(type_name(list[int | None])) == "list[int?]"
+    assert simplified_type_name(type_name(list[pathlib.Path])) == "list[Path]"
+    assert ansi_strip(colored_type(int | None, style=TextStyle("green"))) == "int?"
+
+
+def test_annotated_type_helpers_unwrap_metadata():
+    assert is_iterable_type(Annotated[list[int], "meta"]) is True
+    assert is_iterable_type(Annotated[int, "meta"]) is False
+    assert is_mapping_type(Annotated[dict[str, int], "meta"]) is True
+    assert is_mapping_type(Annotated[list[int], "meta"]) is False
+    assert type_simplified(Annotated[int, "meta"]) is int
+    assert type_simplified(Annotated[list[int], "meta"]) is list
+    assert type_simplified(Annotated[int | Annotated[str, "inner"], "outer"]) == (int, str)
+
+
+def test_get_choices_handles_unions_enums_literals_and_plain_unions():
+    assert get_choices(int) is None
+    assert get_choices(Union[int, str]) is None
+    assert get_choices(Optional[int]) is None  # noqa: UP045
+    assert get_choices(int | str) is None
+    assert get_choices(Literal["a"] | Literal["b"]) == ("a", "b")  # noqa: PYI030
+    assert get_choices(Color | Literal["a"]) == ("RED", "GREEN", "BLUE", "a")
+    assert get_choices(Literal["a", "b"] | None) == ("a", "b")
+    assert get_choices(Annotated[Color, "m"] | Annotated[Literal["x"], "m"]) == (
+        "RED",
+        "GREEN",
+        "BLUE",
+        "x",
+    )
+
+
+def test_typing_docstring_examples_execute():
+    import doctest
+    import inspect
+
+    import objinspect.typing as typing_mod
+
+    parser = doctest.DocTestParser()
+    runner = doctest.DocTestRunner()
+    for name, obj in vars(typing_mod).items():
+        if inspect.isfunction(obj) and obj.__module__ == typing_mod.__name__:
+            doc = inspect.getdoc(obj) or ""
+            cleaned = "\n".join(
+                line for line in doc.splitlines() if not line.strip().startswith("```")
+            )
+            test = parser.get_doctest(cleaned, dict(vars(typing_mod)), name, __file__, 0)
+            result = runner.run(test)
+            assert result.failed == 0, f"Doctest failed in {name}"
