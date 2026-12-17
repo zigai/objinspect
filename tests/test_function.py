@@ -1,6 +1,5 @@
 import asyncio
 import inspect
-import os
 from pathlib import Path
 
 import pytest
@@ -105,7 +104,7 @@ def test_parameter_as_str_formatting_variadics_and_defaults():
 
 
 def test_parameter_as_str_handles_surrogate_paths_and_newlines():
-    bad_path = Path(os.fsdecode(b"/tmp/bad\xffname"))
+    bad_path = Path("/tmp/bad\udcffname")
     path_param = Parameter(
         "p", inspect.Parameter.POSITIONAL_OR_KEYWORD, annotation=Path, default=bad_path
     )
